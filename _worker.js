@@ -34,7 +34,7 @@
  *   GET  /sub?token=...       订阅配置（按 UA 分流：UA 含 shadowrocket 返回小火箭订阅，
  *                             其余返回 mihomo YAML；YAML 会附带 VPN Gate OpenVPN 落地节点，见第 8.2 节；
  *                             来源 IP 为 IPv6 时额外追加各协议 ipv6s 字段的补充节点（端口复用 ports），否则保持 IPv4 输出不变）
- *   GET  /nekobox?token=...  NekoBox 订阅配置（sing-box JSON，仅 WG 节点 500/4500 端口，token 校验同 /sub）
+ *   GET  /nekobox?token=...  NekoBox 订阅配置（sing-box JSON，WG 节点 500/4500 端口 + VPN Gate 住宅落地节点，token 校验同 /sub）
  *   GET  /stats               公开统计（免鉴权、不读 KV；别名 /api/stats）：实时拉取 admin/ips.json 后
  *                             输出 JSON `{"ok":true,"AmneziaWG":n,"MASQUE_H2":n,"MASQUE_H3":n,"total":n}`（详见 handleStats）
  *   GET  /admin               301 -> /admin/
@@ -4445,15 +4445,16 @@ function isIpv6Request(request) {
  * @param {Array} endpoints 已展开的 AmneziaWG 入口（{ip, port} 列表）
  * @returns {object|null} sing-box 配置；无可用节点时返回 null
  */
-function 生成NekoBox配置(wg, endpoints) {
+function 生成NekoBox配置(wg, endpoints, vpnGateNodes = []) {
     const 节点列表 = (Array.isArray(endpoints) ? endpoints : [])
         .filter((ep) => ep && ep.ip && [500, 4500].includes(Number(ep.port)));
     if (!节点列表.length) return null;
     const localAddress = [withMask(wg.addressV4 || "172.16.0.2", "/32")];
     if (wg.addressV6) localAddress.push(withMask(wg.addressV6, "/128"));
-    const 节点 = 节点列表.map((ep, i) => ({
+    const 端口计数 = {};
+    const 节点 = 节点列表.map((ep) => ({
         type: "wireguard",
-        tag: "WARP-" + (i + 1),
+        tag: "WARP-" + ep.port + "-" + (端口计数[ep.port] = (端口计数[ep.port] || 0) + 1),
         server: ep.ip,
         server_port: Number(ep.port),
         local_address: localAddress,
@@ -4463,6 +4464,35 @@ function 生成NekoBox配置(wg, endpoints) {
         mtu: 1280,
     }));
     const 节点标签 = 节点.map((n) => n.tag);
+    // VPN Gate 住宅落地节点：名称保留地区（如「🇺🇸 美国-住宅-1」），经 WARP 链式落地（detour）。
+    // sing-box 上游无 openvpn outbound，按 type:openvpn 输出并带齐 server/server_port/ca/cert/key 等字段。
+    const 已用标签 = new Set(节点标签);
+    const 落地节点 = (Array.isArray(vpnGateNodes) ? vpnGateNodes : [])
+        .filter((n) => n && n.name && n.host && n.port && n.ca && n.cert && n.key)
+        .map((n) => {
+            let tag = String(n.name);
+            if (已用标签.has(tag)) tag = tag + "-" + n.host;
+            已用标签.add(tag);
+            const outbound = {
+                type: "openvpn",
+                tag,
+                server: n.host,
+                server_port: Number(n.port),
+                detour: "🚀 WARP选择",
+                ca: n.ca,
+                cert: n.cert,
+                key: n.key,
+            };
+            if (n.dev) outbound.dev = n.dev;
+            if (n.cipher) outbound.cipher = n.cipher;
+            if (n.dataCiphers) outbound.data_ciphers = n.dataCiphers;
+            if (n.auth) outbound.auth = n.auth;
+            if (n.tlsKind && n.tlsValue) outbound[String(n.tlsKind).replace(/-/g, "_")] = n.tlsValue;
+            if (n.keyDirection !== undefined && n.keyDirection !== null && n.keyDirection !== "") outbound.key_direction = Number(n.keyDirection);
+            if (n.compLzo) outbound.comp_lzo = n.compLzo;
+            return outbound;
+        });
+    const 落地标签 = 落地节点.map((n) => n.tag).sort(compareVpnGateNames);
     return {
         log: { level: "info", timestamp: true },
         dns: {
@@ -4490,6 +4520,12 @@ function 生成NekoBox配置(wg, endpoints) {
         outbounds: [
             {
                 type: "selector",
+                tag: "🏠 落地选择",
+                outbounds: ["🚀 WARP选择", ...落地标签],
+                default: "🚀 WARP选择",
+            },
+            {
+                type: "selector",
                 tag: "🚀 WARP选择",
                 outbounds: ["⚡ 自动选择", ...节点标签, "direct"],
                 default: "⚡ 自动选择",
@@ -4502,12 +4538,13 @@ function 生成NekoBox配置(wg, endpoints) {
                 interval: "3m",
                 tolerance: 50,
             },
+            ...落地节点,
             ...节点,
             { type: "direct", tag: "direct" },
         ],
         route: {
             rules: [{ ip_is_private: true, outbound: "direct" }],
-            final: "🚀 WARP选择",
+            final: "🏠 落地选择",
             auto_detect_interface: true,
         },
         experimental: { cache_file: { enabled: true } },
@@ -4528,11 +4565,12 @@ async function handleNekobox(env, url, ua, includeIpv6 = false) {
     const wg = await kvJson(env, KV_WG);
     if (!wg) return subNotFound();
     let config = null;
+    const vpnGatePromise = loadVPNGatePool(env).catch(() => []);
     try {
         assertWgPrivateKey(wg.privateKey);
         const endpoints = await resolveEndpoints(env, ua);
         const expanded = expandEndpoints(PROTOCOL_AWG, null, endpoints, includeIpv6);
-        config = 生成NekoBox配置(wg, expanded);
+        config = 生成NekoBox配置(wg, expanded, await vpnGatePromise);
     } catch {
         return subNotFound();
     }
