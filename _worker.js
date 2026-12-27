@@ -4437,6 +4437,114 @@ function isIpv6Request(request) {
     return isIpv6Address(requestClientIp(request));
 }
 
+/**
+ * 生成 NekoBox（sing-box）配置：只取现有订阅逻辑展开的 WireGuard 节点，
+ * 且只保留实测可用的 500 / 4500 端口（2408 等端口会超时，故过滤）。
+ * @param {object} wg KV 中的 WireGuard 设备
+ * @param {Array} endpoints 已展开的 AmneziaWG 入口（{ip, port} 列表）
+ * @returns {object|null} sing-box 配置；无可用节点时返回 null
+ */
+function 生成NekoBox配置(wg, endpoints) {
+    const 节点列表 = (Array.isArray(endpoints) ? endpoints : [])
+        .filter((ep) => ep && ep.ip && [500, 4500].includes(Number(ep.port)));
+    if (!节点列表.length) return null;
+    const localAddress = [withMask(wg.addressV4 || "172.16.0.2", "/32")];
+    if (wg.addressV6) localAddress.push(withMask(wg.addressV6, "/128"));
+    const 节点 = 节点列表.map((ep, i) => ({
+        type: "wireguard",
+        tag: "WARP-" + (i + 1),
+        server: ep.ip,
+        server_port: Number(ep.port),
+        local_address: localAddress,
+        private_key: wg.privateKey,
+        peer_public_key: wg.serverPublicKey || WG_SERVER_PUBLIC_KEY,
+        reserved: wgReserved(wg),
+        mtu: 1280,
+    }));
+    const 节点标签 = 节点.map((n) => n.tag);
+    return {
+        log: { level: "info", timestamp: true },
+        dns: {
+            servers: [
+                { tag: "dns-remote", address: "https://1.1.1.1/dns-query", detour: "🚀 WARP选择" },
+                { tag: "dns-local", address: "223.5.5.5", detour: "direct" },
+            ],
+            rules: [{ outbound: "any", server: "dns-local" }],
+            final: "dns-remote",
+            strategy: "prefer_ipv4",
+            independent_cache: true,
+        },
+        inbounds: [
+            {
+                type: "tun",
+                tag: "tun-in",
+                address: ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+                mtu: 9000,
+                auto_route: true,
+                strict_route: true,
+                stack: "mixed",
+                sniff: true,
+            },
+        ],
+        outbounds: [
+            {
+                type: "selector",
+                tag: "🚀 WARP选择",
+                outbounds: ["⚡ 自动选择", ...节点标签, "direct"],
+                default: "⚡ 自动选择",
+            },
+            {
+                type: "urltest",
+                tag: "⚡ 自动选择",
+                outbounds: 节点标签,
+                url: "https://www.gstatic.com/generate_204",
+                interval: "3m",
+                tolerance: 50,
+            },
+            ...节点,
+            { type: "direct", tag: "direct" },
+        ],
+        route: {
+            rules: [{ ip_is_private: true, outbound: "direct" }],
+            final: "🚀 WARP选择",
+            auto_detect_interface: true,
+        },
+        experimental: { cache_file: { enabled: true } },
+    };
+}
+
+/**
+ * NekoBox 自动更新订阅：GET /nekobox?token=…，token 校验与 /sub 完全一致，
+ * 无效 token 一律 404；返回 sing-box JSON 配置。
+ */
+async function handleNekobox(env, url, ua, includeIpv6 = false) {
+    if (!env || !env.KV) return subNotFound();
+    if (!url.searchParams.has("token")) return subNotFound();
+    const token = url.searchParams.get("token") || "";
+    if (!token) return subNotFound();
+    const stored = await readSubToken(env);
+    if (!stored || !safeEqual(token, stored)) return subNotFound();
+    const wg = await kvJson(env, KV_WG);
+    if (!wg) return subNotFound();
+    let config = null;
+    try {
+        assertWgPrivateKey(wg.privateKey);
+        const endpoints = await resolveEndpoints(env, ua);
+        const expanded = expandEndpoints(PROTOCOL_AWG, null, endpoints, includeIpv6);
+        config = 生成NekoBox配置(wg, expanded);
+    } catch {
+        return subNotFound();
+    }
+    if (!config) return subNotFound();
+    return new Response(JSON.stringify(config, null, 2), {
+        headers: {
+            ...JSON_HEADERS,
+            "content-disposition": 'attachment; filename="nekobox.json"',
+            "profile-update-interval": "24",
+        },
+    });
+}
+
 async function handleSub(env, url, ua, includeIpv6 = false) {
     if (!env || !env.KV) return subNotFound();
     // 必须先出现非空的 token 参数，才允许读取 KV，避免被爬虫爆破 KV 空间
@@ -4527,6 +4635,10 @@ export default {
             if (pathname === "/sub") {
                 if (method !== "GET" && method !== "HEAD") return subNotFound();
                 return await handleSub(env, url, ua, isIpv6Request(request));
+            }
+            if (pathname === "/nekobox") {
+                if (method !== "GET" && method !== "HEAD") return methodNotAllowed("GET, HEAD");
+                return await handleNekobox(env, url, ua, isIpv6Request(request));
             }
 
             /* ---- 公开统计：免鉴权、不读 KV（必须排在 /api 前缀鉴权块之前） ---- */
