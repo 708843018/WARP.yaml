@@ -34,6 +34,7 @@
  *   GET  /sub?token=...       订阅配置（按 UA 分流：UA 含 shadowrocket 返回小火箭订阅，
  *                             其余返回 mihomo YAML；YAML 会附带 VPN Gate OpenVPN 落地节点，见第 8.2 节；
  *                             来源 IP 为 IPv6 时额外追加各协议 ipv6s 字段的补充节点（端口复用 ports），否则保持 IPv4 输出不变）
+ *   GET  /nekobox?token=...  NekoBox 订阅配置（sing-box JSON，仅 WG 节点 500/4500 端口，token 校验同 /sub）
  *   GET  /stats               公开统计（免鉴权、不读 KV；别名 /api/stats）：实时拉取 admin/ips.json 后
  *                             输出 JSON `{"ok":true,"AmneziaWG":n,"MASQUE_H2":n,"MASQUE_H3":n,"total":n}`（详见 handleStats）
  *   GET  /admin               301 -> /admin/
@@ -4637,7 +4638,7 @@ export default {
                 return await handleSub(env, url, ua, isIpv6Request(request));
             }
             if (pathname === "/nekobox") {
-                if (method !== "GET" && method !== "HEAD") return methodNotAllowed("GET, HEAD");
+                if (method !== "GET" && method !== "HEAD") return subNotFound();
                 return await handleNekobox(env, url, ua, isIpv6Request(request));
             }
 
