@@ -4540,7 +4540,7 @@ async function handleNekobox(env, url, ua, includeIpv6 = false) {
     return new Response(JSON.stringify(config, null, 2), {
         headers: {
             ...JSON_HEADERS,
-            "content-disposition": 'attachment; filename="nekobox.json"',
+            "content-disposition": 'inline; filename="nekobox.json"',
             "profile-update-interval": "24",
         },
     });
